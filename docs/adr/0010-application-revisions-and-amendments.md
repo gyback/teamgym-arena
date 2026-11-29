@@ -16,6 +16,11 @@ roster snapshot of the competing gymnasts ([ADR-0006](0006-tenancy-and-organisat
 submitted it. The most common case is substituting an injured gymnast, but clubs also add or remove a team, or move
 a team to another class.
 
+Competitions that host many classes, such as the Swedish level classes Level 9 down to Level 3, often let a team rank
+the classes it wants to compete in. The organiser then places each team in one of its choices, for example when the
+team's first choice is full. A team that cannot be placed in any of its choices may need to change its entry to
+another class.
+
 ADR-0006 says the applying club creates, edits and withdraws the application and the organiser reviews it. It does
 not say what an edit after submission means. If the club edits a submitted application in place, the data can change
 while the organiser is reviewing it, or after the organiser has accepted it and started the schedule. Nobody can then
@@ -32,6 +37,8 @@ changes that both parties can trust?
 - The organiser controls whether, and until when, late changes are allowed. Competitions differ: a local cup may
   accept substitutions up to the day of the competition, a championship may close them at a fixed date.
 - Routine late changes, such as a gymnast substitution, stay cheap for the club and for the organiser.
+- A team can rank the **Section** and **Class** combinations it wants to compete in, where the competition allows it,
+  and the organiser's placement of the team is part of the trail.
 - Every state of an application is checked against the competition's rules, which are fixed once the competition is
   published ([ADR-0006](0006-tenancy-and-organisation-model.md)).
 - GDPR: roster snapshots hold personal data about minors. Keeping history must not escape the retention, scrubbing and
@@ -81,13 +88,17 @@ CompetitionApplication                        # aggregate root, xmin concurrency
 ├── Id, CompetitionId, ApplyingOrganisationId, OrganiserOrganisationId
 ├── Status: Draft | Submitted | Accepted | Rejected | Waitlisted | Withdrawn
 ├── CurrentRevisionNumber: int?               # the revision in force; null until the first submission
+├── Placements: EntryPlacement[]              # append-only organiser placements, see section 3
 └── Revisions: ApplicationRevision[]
     ├── Number: int                           # 1, 2, 3 … within the application
     ├── State: Draft | Submitted | Current | Superseded | Declined | Discarded
     ├── CreatedByUserId, CreatedAtUtc
     ├── SubmittedByUserId?, SubmittedAtUtc?
     ├── DecidedByUserId?, DecidedAtUtc?, DecisionNote?   # set when the organiser accepts or declines an amendment
-    └── TeamEntries: TeamEntry[]              # TeamId, Section, Class and the roster snapshot (ADR-0007)
+    └── TeamEntries: TeamEntry[]
+        ├── TeamId
+        ├── Preferences: EntryPreference[]    # rank 1, 2, 3 …, each a Section and a Class; one when ranking is off
+        └── Roster snapshot (ADR-0007)
 ```
 
 - **A submitted revision never changes.** The domain model exposes no way to edit the team entries of a revision that
@@ -129,7 +140,8 @@ or closed) and says, for each **kind of change**, whether it may be proposed in 
 
 - **Roster change:** the same teams in the same **Sections** and **Classes**, with different gymnasts, for example a
   substitution.
-- **Entry change:** a team is added or removed, or moves to another **Section** or **Class**. This affects capacity and
+- **Entry change:** a team is added or removed, or its ranked **Section** and **Class** preferences change (one is
+  added, removed or reordered, which includes moving to another class when ranking is off). This affects capacity and
   the schedule, so organisers will often allow roster changes but not entry changes.
 
 The kind of change is derived by comparing the draft revision with the current one, never taken from the client.
@@ -137,7 +149,33 @@ The kind of change is derived by comparing the draft revision with the current o
 **Withdrawal is not an amendment.** A club can withdraw its application at any time before the competition, which
 sets the status to `Withdrawn` and keeps every revision.
 
-### 3. Visibility and permissions
+### 3. Ranked preferences and placement
+
+Each competition has an **entry preference policy**, owned by `Competitions` and set by the organiser: the most
+preferences a team entry may rank. `1` means no ranking, so every entry names exactly one **Section** and **Class**.
+The policy is set while the competition is a draft and is fixed when it is published, like the rules, so that every
+application to a competition has the same shape.
+
+- **A team ranks Section and Class pairs.** Usually the pairs differ only in **Class** (Level 5 first, Level 6
+  second), but a team can also rank across **Sections**, for example **Mixed** first and **Open** second. No pair
+  appears twice, and every pair is checked against the competition's rules when the revision is submitted, so a team
+  can only rank combinations it is eligible for.
+- **The organiser places each entry, and placing is a review decision, not an amendment.** The organiser places an
+  entry in one of its ranked preferences, or marks it `NotPlaced`. A placement is an `EntryPlacement` on the
+  application: the `TeamId`, the revision number it was made on, the chosen rank (or `NotPlaced`), the organiser's
+  `UserId` and the UTC time. Placements are never edited. Placing the entry again appends a new placement, and the
+  latest one counts, so the trail shows every placement and re-placement.
+- **A placement only applies to the revision it names.** Like accept and decline, the placement command carries the
+  revision number the organiser was shown, and fails with `409 Conflict` if that revision is no longer current. When a
+  new revision becomes current, an entry keeps its placement only if its preferences did not change. Otherwise it is
+  unplaced again and the organiser places it anew.
+- **The organiser can accept an application only when every entry is placed or `NotPlaced`.** The placed preference
+  is the **Section** and **Class** the team competes in, and the one `Scheduling` uses.
+- **A team that did not fit any of its choices** is `NotPlaced` and does not compete. Its club can propose an entry
+  change that removes the team or moves it to a class it did not rank, through the amendment window of section 2, or
+  withdraw the whole application. The organiser never places a team in a class it did not rank.
+
+### 4. Visibility and permissions
 
 This refines the two-party visibility rule of [ADR-0006](0006-tenancy-and-organisation-model.md) without changing it:
 
@@ -146,31 +184,35 @@ This refines the two-party visibility rule of [ADR-0006](0006-tenancy-and-organi
   `Discarded` one, which never left the club. A request for one of those returns `404 Not Found`
   ([ADR-0008](0008-identity-authentication-and-authorisation.md)).
 - Creating, editing, submitting and withdrawing revisions needs `Application.Submit`. Accepting and declining an
-  amendment needs `Application.Review` ([ADR-0008](0008-identity-authentication-and-authorisation.md)). Setting the
-  deadline and amendment policy needs `Competition.Manage`.
+  amendment, and placing entries, need `Application.Review`
+  ([ADR-0008](0008-identity-authentication-and-authorisation.md)). Setting the deadline, the amendment policy and the
+  entry preference policy needs `Competition.Manage`.
 
-### 4. Persistence and personal data
+### 5. Persistence and personal data
 
 - The tables live in the `applications` schema: `competition_applications`, `application_revisions`,
-  `application_team_entries` and `application_roster_entries`. The roster snapshot of
-  [ADR-0007](0007-primary-data-store-and-data-access.md) is now kept per revision.
+  `application_team_entries`, `application_entry_preferences`, `application_entry_placements` and
+  `application_roster_entries`. The roster snapshot of [ADR-0007](0007-primary-data-store-and-data-access.md) is now
+  kept per revision.
 - Revisions multiply roster snapshots. The ADR-0007 rules apply to **every revision**: the 12-month scrub after the
   competition, and erasure or anonymisation on request, clear the personal data in all revisions' roster entries,
   keeping the non-personal counts. History never becomes a reason to keep personal data longer.
 - A `DecisionNote` is written by the organiser for the club. The UI asks organisers not to put personal data in it,
   and it is never logged.
 
-### 5. Integration events
+### 6. Integration events
 
-When the content in force of an `Accepted` application changes (an amendment is accepted), Applications publishes an
-in-process integration event with the application and revision identifiers, so that `Scheduling` can react
-([ADR-0004](0004-backend-runtime-and-architectural-style.md)). Withdrawal publishes its own event, as ADR-0004 already
-foresees.
+When the content in force of an `Accepted` application changes (an amendment is accepted, or an entry is placed
+again), Applications publishes an in-process integration event with the application and revision identifiers, so
+that `Scheduling` can react ([ADR-0004](0004-backend-runtime-and-architectural-style.md)). Withdrawal publishes its
+own event, as ADR-0004 already foresees.
 
 ### Out of scope
 
 - Accepting some amendments automatically, for example a roster change that still satisfies the rules. The policy
   can gain an "accept automatically" setting per kind of change later, without changing this model.
+- How the organiser decides placements: by hand, by capacity per class, or automatically by rank. That is feature
+  work in `Applications`; this ADR only fixes what a placement is and how it is recorded.
 - Late-entry or amendment fees. The MVP has no payments.
 - A general, cross-module audit log of every user action. If one is needed, it gets its own ADR.
 
@@ -181,6 +223,8 @@ foresees.
 - Good, because the trail of who changed and decided what, and when, is the data model itself, not a side table that
   can drift from it.
 - Good, because organisers choose per competition how strict late changes are, and substitutions stay cheap.
+- Good, because a team that does not get its first choice can be placed in another ranked class without an amendment,
+  and the organiser never moves a team to a class it did not ask for.
 - Good, because the model needs only ordinary tables, EF Core and the existing `xmin` concurrency, with no new
   infrastructure.
 - Bad, because every change copies the whole set of team entries and roster snapshots, which multiplies rows and
@@ -188,15 +232,21 @@ foresees.
   revision.
 - Bad, because the application status and the revision states are two state machines that must stay consistent. They
   live in one aggregate and are covered by domain unit tests.
+- Bad, because placements are a third piece of state next to the application status and the revision states, and
+  must be re-checked whenever a new revision becomes current.
 - Bad, because the `applications` tables differ from the list in ADR-0007, which this ADR extends.
 
 ### Confirmation
 
 - Domain unit tests in `tests/Modules/Applications.UnitTests` cover the revision rules: a submitted revision's team
   entries cannot change, resubmission before the deadline, amendments only inside the window and only for the allowed
-  kinds of change, decisions on a stale revision fail, and declining keeps the current revision in force.
+  kinds of change, decisions on a stale revision fail, and declining keeps the current revision in force. They also
+  cover preferences and placement: ranking within the competition's limit and only eligible pairs, placing only in a
+  ranked preference, placements surviving a new revision only when the entry's preferences are unchanged, and
+  accepting only when every entry is placed or `NotPlaced`.
 - Integration tests in `tests/Api.IntegrationTests` cover the endpoints: the organiser gets `404` for a club's draft
-  revision, another organisation gets `404` for the whole application, a stale decision gets `409`, and the scrubbing
+  revision, another organisation gets `404` for the whole application, a stale decision or placement gets `409`, a
+  club cannot place its own entries (`403`), and the scrubbing
   and erasure jobs clear the roster entries of every revision.
 - Code review checks that no handler or EF Core configuration edits a submitted revision's team entries.
 
